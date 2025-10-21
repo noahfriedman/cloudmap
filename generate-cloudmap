@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+
+import argparse
+import json
+import os
+import requests
+import sys
+
+from   math                import log10
+from   PIL                 import Image
+from   requests.exceptions import RequestException
+from   time                import ( gmtime, strftime, strptime )
+from   urllib.parse        import urljoin
+
+from nfpprint import pp, attrs
+
+API_KEY = os.getenv( 'API_KEY' )
+
+class CloudMap( requests.Session ):
+    '''
+    Parameters to this class:
+
+      * product		(default: 'globalir')
+
+        The ID of the satellite product to use.
+        See: http://realearth.ssec.wisc.edu/products/
+
+      * zoom		(default: 1)
+
+        Valid zoom levels are 0 (smallest image) to 20 (largest image).
+
+               LVL  |    IMG DIMEN   | PIXELS/DAY
+		1   |   1024 x  512  |   12 MiPx
+		2   |   2048 x 1024  |   48 MiPx
+		3   |   4096 x 2048  |  192 MiPx
+		4   |   8192 x 4096  |  768 MiPx
+
+	Levels 4 and lower can be used once per hour without
+	exceeding the free daily quota with API key supplied.
+
+      * api_key		(optional, value of $API_KEY or none)
+
+        Without a key, your IP address will be limited to 500 Mpixels/day
+        With a free API Key you can get up to 1000 Mpixels/day. Exceeding
+        these thresholds results in a watermark on the images.
+
+        Register for one at: https://realearth.ssec.wisc.edu/users/
+        See also: https://www.ssec.wisc.edu/realearth/realearth-pro/
+
+    For more API details https://realearth.ssec.wisc.edu/products/globalir
+
+    '''
+
+
+    API_URL = 'https://re.ssec.wisc.edu/api/'
+
+
+    default_headers = {
+        'User-Agent'     : ' '.join( ( 'Mozilla/5.0',
+                                       '(X11; Linux x86_64; rv:139.0)',
+                                       'Gecko/20100101 Firefox/139.0', )),
+
+        # Even with an API key, you must supply a referer or the image will
+        # be watermarked.
+        # This referer always works, but you can also register your own.
+        'Referer'        : 'realearth.ssec.wisc.edu/users/',
+    }
+
+
+    def __init__( self, verbose=False, product='globalir', zoom=1, api_key=None ):
+        super().__init__()
+        self.verbose  = verbose
+        self.product  = product
+        self.zoom     = zoom
+
+        self.img_scale    = 256 # Tiles from SSEC are 256x256
+        self.img_y_tiles  = 2 ** self.zoom
+        self.img_x_tiles  = 2  * self.img_y_tiles
+        self.img_n_tiles  = self.img_x_tiles  * self.img_y_tiles
+        self.img_y_pixels = self.img_scale    * self.img_y_tiles
+        self.img_x_pixels = self.img_scale    * self.img_x_tiles
+        self.img_pixels   = self.img_x_pixels * self.img_y_pixels
+
+        if api_key:
+            # Can also pass 'accesskey=' parameter in URL, but sending it
+            # in an http header is preferred by the service.
+            self.headers.update( { 'RE-Access-Key': api_key } )
+        self.headers.update( self.default_headers )
+
+
+    def _verbose( self, *args, **kwargs ):
+        if self.verbose:
+            kwargs.setdefault( 'file', sys.stderr )
+            print( *args, **kwargs )
+
+
+    def get( self, url='/', *, ignerr=False, verbose=False, **kwargs ):
+        def _lverbose( *args ):
+            if verbose:
+                params = kwargs.get( 'params', None )
+                if params:
+                    pstr = '&'.join( f'{k}={v}' for k, v in params.items() )
+                    args = list( args )
+                    args[ 0 ] += '?' + pstr
+                print( 'GET', *args, file=sys.stderr )
+
+        full_url = urljoin( self.API_URL, url )
+        _lverbose( full_url )
+        resp = super().get( full_url, **kwargs )
+        if ignerr or resp.status_code == 200:
+            return resp
+        else:
+            fmt = '{} {}, URL = {}'
+            msg = fmt.format( resp.status_code, resp.reason, url )
+            raise RequestException( msg )
+
+
+    def product_date( self ):
+        try:
+            return self.img_date
+        except AttributeError:
+            params = { 'products' : self.product }
+            req = self.get( 'time', params=params, verbose=self.verbose )
+            self.img_date = json.loads( req.content )[ self.product ]
+            self._verbose( '    =>', self.exif_format_date( self.img_date ))
+            return self.img_date
+
+
+    def exif_format_date( self, date=None ):
+        def xxsplit( s ):
+            return list( s[ p:p+2 ] for p in range( 0, len( s ), 2 ))
+
+        if date is None:
+            date = self.product_date()
+        d_xx = ':'.join( xxsplit( date[ 0 ] )).replace( ':', '', 1 )
+        t_xx = ':'.join( xxsplit( date[ 1 ] ))
+        return ' '.join( (d_xx, t_xx) )
+
+
+    def tile_generator( self ):
+        n = -1
+        for x in range( self.img_x_tiles ):
+            for y in range( self.img_y_tiles ):
+                n = n + 1
+                yield (n, x, y)
+
+
+    def make_image( self ):
+        date = self.product_date()
+        product_date = '_'.join( (self.product, *date) )
+        params  = { 'products'        : product_date,
+                    'equirectangular' : 'true',
+                    'x'               : 0,
+                    'y'               : 0,
+                    'z'               : self.zoom,
+                   }
+        map_img = Image.new( 'RGB', (self.img_x_pixels, self.img_y_pixels ))
+        scale = self.img_scale
+        if self.verbose:
+            width = int( log10( self.img_x_pixels )) + 1
+            count = self.img_n_tiles
+            self._verbose( f'Fetching {count} tiles of {scale}x{scale} pixels...' )
+        for n, x, y in self.tile_generator():
+            params[ 'x' ] = x
+            params[ 'y' ] = y
+            if self.verbose:
+                x0 = x  * scale
+                y0 = y  * scale
+                x1 = x0 + scale
+                y1 = y0 + scale
+                self._verbose( f'    {n:>3}:  {x:>2},{y:>2}  '
+                               f'({x0:>{width}}, {y0:>{width}}), '
+                               f'({x1:>{width}}, {y1:>{width}})' )
+            tile = self.get( 'image', params=params, stream=True )
+            tile_img = Image.open( tile.raw )
+            map_img.paste( im=tile_img, box=( x * scale, y * scale ))
+        return map_img
+
+
+    def make_exif( self, image ):
+        img_date = self.exif_format_date()
+        url      = urljoin( self.API_URL, '/products/{}'.format( self.product ))
+
+        xt = Image.ExifTags.Base
+        exif = image.getexif()
+        exif[ xt.DateTimeOriginal  ] = img_date
+        exif[ xt.DateTime ]          = img_date
+        exif[ xt.DateTimeDigitized ] = strftime( '%Y:%m:%d %H:%M:%S', gmtime() )
+        exif[ xt.ImageDescription ]  = 'RealEarth global infrared cloud map'
+        exif[ xt.UserComment ]       = '; '.join( ( f'date={img_date}',
+                                                    f'url={url}',
+                                                    f'zoom={self.zoom}' ))
+        return exif
+
+
+    def make_pnginfo( self, image ):
+        from PIL import PngImagePlugin
+        url = urljoin( self.API_URL, '/products/{}'.format( self.product ))
+        pnginfo = PngImagePlugin.PngInfo()
+        pnginfo.add_text( 'URL', url )
+        pnginfo.add_text( 'Zoom', str( self.zoom ))
+        return pnginfo
+
+######
+##
+######
+
+def get_args():
+    output_file_default = 'cloudmap_%Y%m%d_%H%M%S_Z{zoom}.png'
+
+    h = help = {
+        'zoom'    : ( 'Size of image.'
+                      '  1=1024x512'
+                      '  2=2048x1024'
+                      '  3=4096x2048'
+                      '  4=8192x4096' ),
+        'apikey'  : 'API key for SSEC service',
+        'output'  : ( 'File name for PNG output.'
+                      f' Default is "{output_file_default}"'),
+        'verbose' : 'Report progress',
+
+        'epilog'  : """
+                    """ }
+
+    p = argparse.ArgumentParser()
+    p.add_argument( '-a', '--api-key',                      default=API_KEY, help=h[ 'apikey' ])
+    p.add_argument( '-o', '--output-file',  default=output_file_default,     help=h[ 'output' ])
+    p.add_argument( '-v', '--verbose', action='store_true', default=False,   help=h[ 'verbose' ])
+    p.add_argument( '-z', '--zoom',    type=int,            default=1,       help=h[ 'zoom' ])
+    return p.parse_args()
+
+
+def output_file_name( args, session ):
+    fmt = args.output_file
+    if fmt.find( '%' ) >= 0:
+        pdate     = session.product_date()
+        maptime   = strptime( ''.join( pdate ), '%Y%m%d%H%M%S' )
+        fmt       = strftime( fmt, maptime )
+
+    for kw in ('zoom',):
+        if (beg := 1 + fmt.lower().find( '{' + kw )) > 0:
+            end = beg + len( kw )
+            if fmt[ end ] in (':', '}'):
+                fmt = fmt[ :beg ] + kw + fmt[ end: ]
+    return fmt.format( zoom=session.zoom )
+
+
+
+def main():
+    args = get_args()
+    session  = CloudMap( api_key = args.api_key,
+                         verbose = args.verbose,
+                         zoom    = args.zoom,  )
+    filename = output_file_name( args, session )
+
+    image    = session.make_image()
+    exif     = session.make_exif( image )
+    pnginfo  = session.make_pnginfo( image )
+
+    image.save( filename, 'PNG', exif=exif, pnginfo=pnginfo )
+    session._verbose( 'Wrote {}x{} image to {}'.format(
+        session.img_x_pixels,
+        session.img_y_pixels,
+        filename ))
+
+######
+##
+######
+
+if __name__ == '__main__':
+    sys.exit( main() )
+
+# eof
