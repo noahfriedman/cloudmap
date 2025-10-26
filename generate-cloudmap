@@ -1,4 +1,23 @@
 #!/usr/bin/env python3
+# generate-cloudmap --- get current global cloud map
+# Author: Noah Friedman <friedman@splode.com>
+# Created: 2025-10-05
+
+# Copyright (C) 2025 Noah S. Friedman
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation; either version 2 of the License, or
+# (at your option) any later version.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+
 
 import argparse
 import json
@@ -12,9 +31,10 @@ from   requests.exceptions import RequestException
 from   time                import ( gmtime, strftime, strptime )
 from   urllib.parse        import urljoin
 
-from nfpprint import pp, attrs
 
+VERSION = '2025.10.25.01'
 API_KEY = os.getenv( 'API_KEY' )
+
 
 class CloudMap( requests.Session ):
     '''
@@ -55,10 +75,13 @@ class CloudMap( requests.Session ):
     API_URL = 'https://re.ssec.wisc.edu/api/'
 
 
+    program_nv  = f'generate-cloudmap/{VERSION}'
+    program_url = 'https://github.com/noahfriedman/generate-cloudmap'
     default_headers = {
         'User-Agent'     : ' '.join( ( 'Mozilla/5.0',
-                                       '(X11; Linux x86_64; rv:139.0)',
-                                       'Gecko/20100101 Firefox/139.0', )),
+                                       f'(compatible; {program_nv}; +{program_url})',
+                                       'Gecko/20100101',
+                                       'Firefox/139.0', )),
 
         # Even with an API key, you must supply a referer or the image will
         # be watermarked.
@@ -207,6 +230,7 @@ class CloudMap( requests.Session ):
 
 def get_args():
     output_file_default = 'cloudmap_%Y%m%d_%H%M%S_Z{zoom}.png'
+    output_file_default_quoted = output_file_default.replace( '%', '%%' )
 
     h = help = {
         'zoom'    : ( 'Size of image.'
@@ -216,8 +240,9 @@ def get_args():
                       '  4=8192x4096' ),
         'apikey'  : 'API key for SSEC service',
         'output'  : ( 'File name for PNG output.'
-                      f' Default is "{output_file_default}"'),
+                      f' Default is "{output_file_default_quoted}"'),
         'verbose' : 'Report progress',
+        'version' : 'Display program version',
 
         'epilog'  : """
                     """ }
@@ -226,6 +251,8 @@ def get_args():
     p.add_argument( '-a', '--api-key',                      default=API_KEY, help=h[ 'apikey' ])
     p.add_argument( '-o', '--output-file',  default=output_file_default,     help=h[ 'output' ])
     p.add_argument( '-v', '--verbose', action='store_true', default=False,   help=h[ 'verbose' ])
+    p.add_argument( '-V', '--version', action='version',    version=f'%(prog)s version {VERSION}',
+                                                                             help=h[ 'version' ])
     p.add_argument( '-z', '--zoom',    type=int,            default=1,       help=h[ 'zoom' ])
     return p.parse_args()
 
@@ -270,4 +297,7 @@ def main():
 if __name__ == '__main__':
     sys.exit( main() )
 
-# eof
+
+# local variables:
+# eval: (nf-updver-mode 1)
+# end:
